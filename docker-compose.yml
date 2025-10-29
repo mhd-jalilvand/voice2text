@@ -1,0 +1,25 @@
+version: "3.9"
+services:
+  voice2text:
+    build: .
+    image: voice2text:latest
+    ports:
+      - "9000:8000"
+    environment:
+      - WHISPER_MODEL=small
+      - DEVICE=cpu # change to 'cuda' when running with GPU
+      - WHISPER_COMPUTE_TYPE=int8 # float16 recommended for GPU
+      - CPU_THREADS=4
+      - NUM_WORKERS=1
+    volumes:
+      - model-cache:/root/.cache
+    # To use GPU with NVIDIA Container Toolkit, uncomment the following:
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - capabilities: [gpu]
+    # Or if using docker run, pass: --gpus all
+
+volumes:
+  model-cache:

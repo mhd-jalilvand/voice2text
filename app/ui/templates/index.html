@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Voice2Text - آپلود و تبدیل به متن</title>
+    <style>
+      body { font-family: sans-serif; max-width: 900px; margin: 32px auto; padding: 0 16px; color: #222; }
+      h1 { font-size: 22px; margin-bottom: 16px; }
+      label { display: block; margin-top: 12px; }
+      input[type="text"], textarea { width: 100%; box-sizing: border-box; padding: 8px; font-family: inherit; }
+      textarea { min-height: 110px; }
+      .row { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 16px; }
+      .result {
+        background: #fafafa;
+        border: 1px solid #eee;
+        padding: 8px;
+        border-radius: 6px;
+        max-height: 320px;
+        overflow: auto;
+      }
+      .result pre { margin: 0; white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; }
+      #originalText { direction: rtl; }
+      #translatedText { direction: ltr; unicode-bidi: plaintext; }
+      button { margin-top: 16px; padding: 10px 16px; font-size: 14px; }
+      .muted { color: #666; font-size: 12px; }
+      .spinner { display:none; margin-top: 8px; }
+      .error { color: #b00020; margin-top: 8px; }
+      .small { font-size: 12px; }
+      @media (max-width: 800px) { .row { grid-template-columns: 1fr; } }
+    </style>
+  </head>
+  <body>
+    <h1>تبدیل ویس به متن + ترجمه</h1>
+    <form id="uploadForm" novalidate>
+      <label>فایل صوتی (wav/mp3/m4a/webm/ogg):
+        <input type="file" id="audio" name="audio" accept="audio/*" />
+      </label>
+      <div style="margin-top:8px;">
+        <button type="button" id="startRec">شروع ضبط از میکروفون</button>
+        <button type="button" id="stopRec" disabled>توقف ضبط</button>
+        <span id="recStatus" class="muted"></span>
+        <span id="recTimer" class="muted" style="margin-right:8px;"></span>
+      </div>
+      <div style="margin-top:8px;">
+        <audio id="recPreview" controls style="width:100%; display:none;"></audio>
+      </div>
+      <label>زبان (اختیاری، مثلا fa برای فارسی):
+        <input type="text" id="language" name="language" placeholder="fa یا خالی برای تشخیص خودکار" />
+      </label>
+      <label>
+        <input type="checkbox" id="force_fa" name="force_fa" checked />
+        ورودی فارسی است (برای دقت بهتر توصیه می‌شود)
+      </label>
+      <label>متن راهنما (اختیاری):
+        <textarea id="initial_prompt" name="initial_prompt" placeholder="متن راهنما برای شروع"></textarea>
+      </label>
+      <label>
+        <input type="checkbox" id="vad_filter" name="vad_filter" checked />
+        فیلتر سکوت/نویز (VAD)
+      </label>
+      <button type="submit">ارسال و تبدیل</button>
+      <div class="spinner" id="spinner">در حال پردازش...</div>
+      <div class="error" id="error"></div>
+    </form>
+
+    <div class="row">
+      <div>
+        <h3>متن اصلی</h3>
+        <div class="result">
+          <pre id="originalText" class="small"></pre>
+        </div>
+      </div>
+      <div>
+        <h3>ترجمه</h3>
+        <div class="result">
+          <pre id="translatedText" class="small"></pre>
+        </div>
+      </div>
+    </div>
+
+    <p class="muted" id="meta"></p>
+
+    <script>
+      const form = document.getElementById('uploadForm');
+      const spinner = document.getElementById('spinner');
+      const errorBox = document.getElementById('error');
+      const originalText = document.getElementById('originalText');
+      const translatedText = document.getElementById('translatedText');
+      const meta = document.getElementById('meta');
+
+      const startRecBtn = document.getElementById('startRec');
+      const stopRecBtn = document.getElementById('stopRec');
+      const recStatus = document.getElementById('recStatus');
+      const recTimer = document.getElementById('recTimer');
+      const recPreview = document.getElementById('recPreview');
+      const fileInput = document.getElementById('audio');
+
+      let mediaRecorder = null;
+      let recordedChunks = [];
+      let recordedBlob = null;
+      let recStream = null;
+      let recInterval = null;
+      let recStartTime = 0;
+
+      function formatTime(ms) {
+        const sec = Math.floor(ms / 1000);
+        const m = String(Math.floor(sec / 60)).padStart(2,'0');
+        const s = String(sec % 60).padStart(2,'0');
+        return `${m}:${s}`;
+      }
+
+      async function startRecording() {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          errorBox.textContent = 'مرورگر از ضبط صدا پشتیبانی نمی‌کند.';
+          return;
+        }
+        try {
+          recStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          const mime = MediaRecorder.isTypeSupported('audio/webm')
+            ? 'audio/webm'
+            : (MediaRecorder.isTypeSupported('audio/ogg; codecs=opus') ? 'audio/ogg; codecs=opus' : '');
+          mediaRecorder = mime ? new MediaRecorder(recStream, { mimeType: mime }) : new MediaRecorder(recStream);
+          recordedChunks = [];
+          recordedBlob = null;
+          mediaRecorder.ondataavailable = (e) => { if (e.data && e.data.size > 0) recordedChunks.push(e.data); };
+          mediaRecorder.onstop = () => {
+            try { recStream.getTracks().forEach(t => t.stop()); } catch {}
+            recStream = null;
+            const type = mediaRecorder.mimeType || 'audio/webm';
+            recordedBlob = new Blob(recordedChunks, { type });
+            if (recPreview) {
+              recPreview.src = URL.createObjectURL(recordedBlob);
+              recPreview.style.display = 'block';
+            }
+          };
+          mediaRecorder.start(100);
+          startRecBtn.disabled = true;
+          stopRecBtn.disabled = false;
+          fileInput.disabled = true;
+          recStatus.textContent = 'در حال ضبط...';
+          recStartTime = Date.now();
+          recTimer.textContent = '00:00';
+          if (recInterval) clearInterval(recInterval);
+          recInterval = setInterval(() => { recTimer.textContent = formatTime(Date.now() - recStartTime); }, 250);
+        } catch (err) {
+          errorBox.textContent = 'دسترسی به میکروفون ممکن نیست: ' + (err.message || String(err));
+        }
+      }
+
+      function stopRecording() {
+        if (mediaRecorder && mediaRecorder.state !== 'inactive') { mediaRecorder.stop(); }
+        startRecBtn.disabled = false;
+        stopRecBtn.disabled = true;
+        fileInput.disabled = false;
+        recStatus.textContent = 'ضبط متوقف شد';
+        if (recInterval) { clearInterval(recInterval); recInterval = null; }
+      }
+
+      startRecBtn.addEventListener('click', startRecording);
+      stopRecBtn.addEventListener('click', stopRecording);
+
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        errorBox.textContent = '';
+        originalText.textContent = '';
+        translatedText.textContent = '';
+        meta.textContent = '';
+
+        const file = document.getElementById('audio').files[0];
+        const audio = recordedBlob || file;
+        if (!audio) { errorBox.textContent = 'لطفا فایل صوتی انتخاب کنید یا ضبط کنید.'; return; }
+
+        const language = document.getElementById('language').value.trim();
+        const initial_prompt = document.getElementById('initial_prompt').value;
+        const vad_filter = document.getElementById('vad_filter').checked ? 'true' : 'false';
+        const force_fa = document.getElementById('force_fa').checked ? 'true' : 'false';
+
+        const fd = new FormData();
+        if (audio === recordedBlob) {
+          const ext = (recordedBlob && recordedBlob.type && recordedBlob.type.includes('ogg')) ? 'ogg' : 'webm';
+          fd.append('audio', recordedBlob, `recording.${ext}`);
+        } else {
+          fd.append('audio', audio);
+        }
+        if (language) fd.append('language', language);
+        fd.append('force_fa', force_fa);
+        if (initial_prompt) fd.append('initial_prompt', initial_prompt);
+        fd.append('vad_filter', vad_filter);
+
+        spinner.style.display = 'inline-block';
+        try {
+          const resp = await fetch('/transcribe-both', { method: 'POST', body: fd });
+          const data = await resp.json();
+          if (!resp.ok) throw new Error(data.detail || 'خطا در پردازش');
+          originalText.textContent = data.transcription?.text || '';
+          translatedText.textContent = data.translation?.text || '';
+          const lang = data.transcription?.info?.language || 'unknown';
+          const t1 = data.transcription?.info?.time;
+          const t2 = data.translation?.info?.time;
+          const target = data.translation?.info?.target || 'n/a';
+          const method = data.translation?.info?.method || 'n/a';
+          meta.textContent = `زبان تشخیص داده‌شده: ${lang} | ترجمه به: ${target} (${method}) | زمان‌ها (ثانیه): متن اصلی=${t1?.toFixed? t1.toFixed(2) : t1}, ترجمه=${t2?.toFixed? t2.toFixed(2) : t2}`;
+        } catch (err) {
+          errorBox.textContent = err.message || String(err);
+        } finally {
+          spinner.style.display = 'none';
+        }
+      });
+    </script>
+  </body>
+</html>
